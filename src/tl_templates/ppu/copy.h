@@ -421,4 +421,22 @@ TL_DEVICE void aiu_load(void const *smem_ptr, void const *global_ptr,
 #undef TL_AIU_LOAD_ASM
 }
 
+// Global L2 prefetch (vmem.prefetch.b32.kp6). Eviction policies are not
+// supported: the toolchain drops the policy suffix and degrades the prefetch
+// to the L1 path (kp1), so only the policy-less form is emitted.
+template <int EvictPriority, bool IsGlobal>
+TL_DEVICE void prefetch_l2(const void *ptr) {
+  static_assert(IsGlobal, "tl::prefetch_l2 on PPU only supports global memory");
+  static_assert(EvictPriority == -1,
+                "tl::prefetch_l2 on PPU does not support eviction policies");
+  asm volatile("ppu.prefetch.global.L2 [%0];" : : "l"(ptr) : "memory");
+}
+
+// Global L1 prefetch (vmem.prefetch.b32.kp1). The local L1 and uniform-L1 forms
+// have no distinct PPU encoding, so only the global form exists.
+template <bool IsGlobal> TL_DEVICE void prefetch_l1(const void *ptr) {
+  static_assert(IsGlobal, "tl::prefetch_l1 on PPU only supports global memory");
+  asm volatile("ppu.prefetch.global.L1 [%0];" : : "l"(ptr) : "memory");
+}
+
 } // namespace tl
