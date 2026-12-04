@@ -98,6 +98,20 @@ def _normalize_value(value, sort_dict_items: bool = False):
     return value
 
 
+def _autotune_input_signature(
+    inputs: list[Any] | None,
+    do_not_specialize: tuple[str, ...] | list[str] | None = None,
+) -> tuple | None:
+    """Identity of concrete autotune inputs (dtype/shape/stride per tensor).
+
+    Returns None without captured inputs or when captured shapes may encode
+    parameters excluded by `do_not_specialize`.
+    """
+    if inputs is None or do_not_specialize:
+        return None
+    return tuple(_normalize_value(item) for item in inputs)
+
+
 @dataclass
 class _BenchmarkWorkerState:
     jit_input_tensors: Any = None
@@ -133,6 +147,8 @@ class AutoTuner:
         self.ref_input_tensors = None
         self.jit_compile = None
         self.jit_elaborate = None
+        self._captured_inputs = None
+        self._do_not_specialize = None
         # Early stop state (set by run(), read by _benchmark_target worker threads)
         self._early_stop_enabled = False
         self._early_stop_factor = 2.0
@@ -258,11 +274,13 @@ class AutoTuner:
         # If the program is under `with set_autotune_inputs` context,
         # freeze captured tensors now so benchmark worker threads do not
         # lose them via thread-local storage lookups.
+        self._captured_inputs = None
         captured_inputs = get_autotune_inputs()
         if captured_inputs is not None:
             if supply_prog is not None:
                 logger.warning("`supply_prog` will be ignored as this program is under `with set_autotune_inputs` context.")
             frozen_inputs = list(captured_inputs)
+            self._captured_inputs = frozen_inputs
             cached_tensors_by_device = {}
 
             def supply_prog(device, _frozen_inputs=frozen_inputs, _cached_tensors_by_device=cached_tensors_by_device):
@@ -303,10 +321,16 @@ class AutoTuner:
 
         return self
 
-    def set_kernel_parameters(self, k_parameters: tuple[tuple[Any, ...], tuple[tuple[str, Any], ...]], f_parameters: dict[str, Any]):
+    def set_kernel_parameters(
+        self,
+        k_parameters: tuple[tuple[Any, ...], tuple[tuple[str, Any], ...]],
+        f_parameters: dict[str, Any],
+        do_not_specialize: tuple[str, ...] | list[str] | None = None,
+    ):
         # for cache key generation
         self._kernel_parameters = k_parameters
         self._function_parameters = f_parameters
+        self._do_not_specialize = do_not_specialize
 
     def _validate_input_supply_requirements(self, prim_func: PrimFunc, out_idx: list[int] | int | None):
         if self.profile_args.supply_prog is not None:
@@ -337,13 +361,13 @@ class AutoTuner:
         # importable functions may serialize by name, while closures may hold
         # unpicklable runtime state. Avoid cache reuse rather than risk serving
         # results produced with different input or validation behavior.
-        if any(
-            callback is not None
-            for callback in (
-                self.profile_args.ref_prog,
-                self.profile_args.supply_prog,
-                self.profile_args.manual_check_prog,
-            )
+        # The supply program derived from `set_autotune_inputs` is the exception:
+        # captured inputs are identified by their signature unless shape changes
+        # are explicitly covered by `do_not_specialize`.
+        if (
+            self.profile_args.ref_prog is not None
+            or self.profile_args.manual_check_prog is not None
+            or (self.profile_args.supply_prog is not None and self._captured_inputs is None)
         ):
             return None
 
@@ -365,6 +389,7 @@ class AutoTuner:
             "configs": self.configs,
             "compile_args": hash(self.compile_args),
             "profile_args": hash(self.profile_args),
+            "captured_inputs": _autotune_input_signature(self._captured_inputs, self._do_not_specialize),
         }
         # Sort keys to ensure consistency
         key_string = json.dumps(key_data, sort_keys=True)
@@ -1303,7 +1328,11 @@ class AutoTuneImpl(Generic[_P, _T]):
         else:
             norm_args = _normalize_value(args, sort_dict_items=True)
             norm_kwargs = _normalize_value(kwargs, sort_dict_items=True)
-        key = (norm_args, norm_kwargs)
+        # Dynamic shapes are not call arguments, so the signature of the inputs
+        # captured through `set_autotune_inputs` is part of the key unless it
+        # would reintroduce parameters excluded by `do_not_specialize`.
+        captured_input_signature = _autotune_input_signature(get_autotune_inputs(), self.do_not_specialize)
+        key = (norm_args, norm_kwargs, captured_input_signature)
         if key not in self._tuner_cache:
 
             def jit_elaborate(**config_arg):
@@ -1314,7 +1343,11 @@ class AutoTuneImpl(Generic[_P, _T]):
 
             autotuner.jit_compile = self._make_jit_compile_func(mode, args, kwargs)
             autotuner.jit_elaborate = jit_elaborate
-            autotuner.set_kernel_parameters(key, self.jit_impl.signature.parameters)
+            autotuner.set_kernel_parameters(
+                (norm_args, norm_kwargs),
+                self.jit_impl.signature.parameters,
+                do_not_specialize=self.do_not_specialize,
+            )
 
             artifact = autotuner.run()
             self._tuner_cache[key] = artifact.kernel, artifact.config
