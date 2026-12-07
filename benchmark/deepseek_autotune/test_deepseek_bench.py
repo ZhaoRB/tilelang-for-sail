@@ -59,12 +59,23 @@ _TIER = os.environ.get("BENCHMARK_CONFIG", "DAILY").upper()
 PROFILE_CYCLES = os.environ.get("TILELANG_PROFILE_CYCLES", "1") == "1"
 # Skip reference benchmarks (both latency do_bench and ncu/acu cycle profiling).
 SKIP_REF = os.environ.get("TILELANG_SKIP_REF", "1") == "1"
+# Write the resolved value back so utils.bench_ref() (which reads the env var
+# independently, default "0") honors the same default as this entry point.
+os.environ["TILELANG_SKIP_REF"] = "1" if SKIP_REF else "0"
 # Device for cycle profiling: auto-detected if None.
 PROFILE_DEV = os.environ.get("TILELANG_PROFILE_DEV", None)
 
 
 # ---------------------------------------------------------------------------
 # Per-kernel metadata for cycle profiling
+#
+# "tl_kernel" is the exact device kernel name the profiler must restrict to
+# (acu/ncu -k).  Verified by compiling each benchmark on PPU1.5 and reading
+# the __global__ names from the generated device source.  Naming traps:
+#   - dsa_bwd: a zero-init T.Kernel precedes the compute one, so the compute
+#     kernel is main_kernel_1 (main_kernel is the zero-init).
+#   - mla_paged: num_split=1 selects the main_no_split prim_func, hence
+#     main_no_split_kernel (not main_kernel).
 # ---------------------------------------------------------------------------
 
 _KERNEL_META = {
@@ -74,6 +85,7 @@ _KERNEL_META = {
         "ref_name": "FlashMLA",
         "config_keys": ["block_N", "block_H", "num_stages", "threads"],
         "ref_filters": ["flash_fwd"],
+        "tl_kernel": "main_kernel",
     },
     "mla_paged": {
         "name": "MLA Decode Paged",
@@ -81,6 +93,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["block_N", "block_H", "num_stages", "threads"],
         "ref_filters": None,
+        "tl_kernel": "main_no_split_kernel",
     },
     "deepgemm": {
         "name": "DeepGEMM FP8",
@@ -88,6 +101,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["block_N", "num_stages", "threads", "enable_rasteration"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel",
     },
     "nsa": {
         "name": "NSA Fwd",
@@ -95,6 +109,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["num_stages", "threads"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel",
     },
     "nsa_decode": {
         "name": "NSA Decode",
@@ -102,6 +117,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["num_stages", "threads"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel",
     },
     "mhc": {
         "name": "mHC Pre",
@@ -109,6 +125,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["token_block", "hidden_block", "num_stages"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel",
     },
     "mhc_big_fuse": {
         "name": "mHC BigFuse",
@@ -116,6 +133,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["threads", "num_stages"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel",
     },
     "mhc_post": {
         "name": "mHC Post",
@@ -123,6 +141,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["n_thr", "h_blk"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel",
     },
     "v32": {
         "name": "V32 Sparse MLA Fwd",
@@ -130,6 +149,7 @@ _KERNEL_META = {
         "ref_name": "FlashMLA",
         "config_keys": ["block_I", "num_stages", "threads"],
         "ref_filters": ["flash"],
+        "tl_kernel": "main_kernel",
     },
     "v32_bwd": {
         "name": "V32 Sparse MLA Bwd",
@@ -137,6 +157,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["block_size", "num_stages", "threads"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel",
     },
     "dsa_bwd": {
         "name": "DSA Sparse MLA Bwd",
@@ -144,6 +165,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["block_size", "num_stages", "threads"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel_1",
     },
     "dsa_fwd": {
         "name": "DSA Sparse MLA Fwd",
@@ -151,6 +173,7 @@ _KERNEL_META = {
         "ref_name": "Reference",
         "config_keys": ["block_I", "num_stages", "threads"],
         "ref_filters": None,
+        "tl_kernel": "main_kernel",
     },
 }
 
@@ -191,7 +214,18 @@ def _maybe_profile(kernel_key, problem_args, best_config):
     else:
         os.environ.pop("TILELANG_PASS_CONFIGS", None)
 
-    tl_cycle, tl_tc = run_cycle_on_device(script_path, profile_args, dev=dev, log_file=log_file, framework="tilelang")
+    # Restrict the profiler to the exact TileLang device kernel; without this
+    # acu/ncu replays every setup kernel (tens of thousands for sparse benches).
+    tl_kernel = meta.get("tl_kernel")
+    tl_cycle, tl_tc = run_cycle_on_device(
+        script_path,
+        profile_args,
+        dev=dev,
+        log_file=log_file,
+        framework="tilelang",
+        kernel_filters=[tl_kernel] if tl_kernel else None,
+        profiler_kernel_name=tl_kernel,
+    )
 
     # Profile reference (skip when TILELANG_SKIP_REF=1)
     if SKIP_REF:
